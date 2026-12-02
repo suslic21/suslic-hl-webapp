@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hyperliquid Bot — Подключение кошелька</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f1419;
+      color: #e6edf3;
+      margin: 0;
+      padding: 20px;
+    }
+    .card {
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 12px;
+      padding: 18px;
+      max-width: 440px;
+      margin: 0 auto;
+    }
+    h2 { margin-top: 0; font-size: 18px; }
+    p { font-size: 14px; color: #8b949e; line-height: 1.45; }
+    button {
+      width: 100%;
+      padding: 12px;
+      margin-top: 10px;
+      border: none;
+      border-radius: 8px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      background: #2ea043;
+      color: #fff;
+    }
+    button:disabled { background: #30363d; color: #8b949e; cursor: not-allowed; }
+    .status {
+      margin-top: 14px;
+      padding: 10px;
+      border-radius: 8px;
+      background: #0d1117;
+      font-size: 13px;
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Подключение к Hyperliquid</h2>
+    <p>
+      Бот использует <b>Agent Wallet</b> (только торговля, без права вывода средств)
+      и <b>Builder Code</b>. Средства остаются на вашем аккаунте Hyperliquid.
+    </p>
+    <button id="connectBtn">1. Подключить кошелёк</button>
+    <button id="approveBtn" disabled>2. Выдать доступ боту</button>
+    <div id="status" class="status">Ожидание подключения...</div>
+  </div>
+
+  <script>
+    const tg = window.Telegram?.WebApp;
+    if (tg) tg.expand();
+
+    // Параметры передаются через query string: ?builder=0x...&maxFee=0.05%&testnet=true
+    const params = new URLSearchParams(window.location.search);
+    const BUILDER_ADDRESS = (params.get("builder") || "").toLowerCase();
+    const MAX_FEE_RATE = params.get("maxFee") || "0.05%";
+    const IS_TESTNET = params.get("testnet") !== "false";
+    const API_URL = IS_TESTNET
+      ? "https://api.hyperliquid-testnet.xyz/exchange"
+      : "https://api.hyperliquid.xyz/exchange";
+
+    const statusEl = document.getElementById("status");
+    const connectBtn = document.getElementById("connectBtn");
+    const approveBtn = document.getElementById("approveBtn");
+
+    let provider, signer, userAddress;
+
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+    }
+
+    connectBtn.onclick = async () => {
+      try {
+        if (!window.ethereum) {
+          setStatus("Не найден EVM-кошелёк (откройте через браузер с MetaMask/Rabby).");
+          return;
+        }
+        provider = new ethers.BrowserProvider(window.ethereum);
+        await provider.send("eth_requestAccounts", []);
+        signer = await provider.getSigner();
+        userAddress = await signer.getAddress();
+        setStatus("Подключён: " + userAddress);
+        approveBtn.disabled = false;
+      } catch (e) {
+        setStatus("Ошибка подключения: " + (e.message || e));
+      }
+    };
+
+    approveBtn.onclick = async () => {
+      try {
+        if (!BUILDER_ADDRESS) {
+          setStatus("Ошибка: не передан параметр ?builder=0x...");
+          return;
+        }
+        approveBtn.disabled = true;
+        setStatus("Генерация trade-only Agent Wallet...");
+
+        const agentWallet = ethers.Wallet.createRandom();
+        const chainIdHex = IS_TESTNET ? "0x66eee" : "0xa4b1"; // Arbitrum Sepolia / Arbitrum One
+        const signatureChainId = chainIdHex;
+        const hlChain = IS_TESTNET ? "Testnet" : "Mainnet";
+
+        const domain = {
+          name: "HyperliquidSignTransaction",
+          version: "1",
+          chainId: parseInt(signatureChainId, 16),
+          verifyingContract: "0x0000000000000000000000000000000000000000"
+        };
+
+        // 1. ApproveAgent
+        const nonce1 = Date.now();
+        const agentTypes = {
+          "HyperliquidTransaction:ApproveAgent": [
+            { name: "hyperliquidChain", type: "string" },
+            { name: "agentAddress", type: "address" },
+            { name: "agentName", type: "string" },
+            { name: "nonce", type: "uint64" }
+          ]
+        };
+        const agentMsg = {
+          hyperliquidChain: hlChain,
+          agentAddress: agentWallet.address.toLowerCase(),
+          agentName: "hl_risk_bot",
+          nonce: nonce1
+        };
+
+        setStatus("Подпишите ApproveAgent в кошельке (1/2)...");
+        const sig1 = await signer.signTypedData(domain, agentTypes, agentMsg);
+        const r1 = ethers.Signature.from(sig1);
+
+        const res1 = await fetch(API_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: {
+              type: "approveAgent",
+              hyperliquidChain: hlChain,
+              signatureChainId,
+              agentAddress: agentWallet.address.toLowerCase(),
+              agentName: "hl_risk_bot",
+              nonce: nonce1
+            },
+            nonce: nonce1,
+            signature: { r: r1.r, s: r1.s, v: r1.v }
+          })
+        });
+        const j1 = await res1.json();
+        if (j1.status !== "ok") throw new Error("approveAgent: " + JSON.stringify(j1));
+
+        // 2. ApproveBuilderFee
+        const nonce2 = Date.now();
+        const feeTypes = {
+          "HyperliquidTransaction:ApproveBuilderFee": [
+            { name: "hyperliquidChain", type: "string" },
+            { name: "maxFeeRate", type: "string" },
+            { name: "builder", type: "address" },
+            { name: "nonce", type: "uint64" }
+          ]
+        };
+        const feeMsg = {
+          hyperliquidChain: hlChain,
+          maxFeeRate: MAX_FEE_RATE,
+          builder: BUILDER_ADDRESS,
+          nonce: nonce2
+        };
+
+        setStatus("Подпишите ApproveBuilderFee в кошельке (2/2)...");
+        const sig2 = await signer.signTypedData(domain, feeTypes, feeMsg);
+        const r2 = ethers.Signature.from(sig2);
+
+        const res2 = await fetch(API_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: {
+              type: "approveBuilderFee",
+              hyperliquidChain: hlChain,
+              signatureChainId,
+              maxFeeRate: MAX_FEE_RATE,
+              builder: BUILDER_ADDRESS,
+              nonce: nonce2
+            },
+            nonce: nonce2,
+            signature: { r: r2.r, s: r2.s, v: r2.v }
+          })
+        });
+        const j2 = await res2.json();
+        if (j2.status !== "ok") throw new Error("approveBuilderFee: " + JSON.stringify(j2));
+
+        const payload = JSON.stringify({
+          wallet_address: userAddress.toLowerCase(),
+          agent_private_key: agentWallet.privateKey
+        });
+
+        if (tg && tg.initData) {
+          tg.sendData(payload);
+          setStatus("Готово! Возвращаемся в бот...");
+          setTimeout(() => tg.close(), 1000);
+        } else {
+          setStatus("Готово! Вне Telegram скопируйте команду для бота:\n/connect " + userAddress + " " + agentWallet.privateKey);
+        }
+      } catch (e) {
+        setStatus("Ошибка: " + (e.message || e));
+        approveBtn.disabled = false;
+      }
+    };
+  </script>
+</body>
+</html>
